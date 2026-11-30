@@ -11,6 +11,7 @@ from warehouse_suit.ai_materials import (
     ai_similar_production_items,
 )
 from warehouse_suit.assistant.files import read_attachment_text
+from warehouse_suit.assistant.questions import user_question
 from warehouse_suit.assistant.memory import get_memory, save_memory
 from warehouse_suit.assistant_actions import REGISTRY, perform_action
 from warehouse_suit.category_rules import rules_text
@@ -23,6 +24,7 @@ LOGGER = logging.getLogger("warehouse_suit.assistant")
 TOOL_TEXT_LIMIT = 24000
 
 READ_NAMES = (
+    "ask_user",
     "list_my_todos",
     "remember_note",
     "schedule_reminder",
@@ -91,8 +93,8 @@ def execute_tool(name, arguments, ctx):
     if name not in allowed:
         _log(name, started, "denied")
         return _fail("当前助手不能使用该工具")
-    payload = _arguments(arguments)
     try:
+        payload = _arguments(arguments)
         if name == "task":
             if ctx.get("depth"):
                 result = _fail("子助手不能再派生子助手")
@@ -111,6 +113,13 @@ def execute_tool(name, arguments, ctx):
 
 
 def _read(name, payload, ctx):
+    if name == "ask_user":
+        question = user_question(payload)
+        return {
+            **_ok(_dump({"question": question})),
+            "question": question,
+            "events": [{"type": "ask_user", "question": question}],
+        }
     cursor = ctx["conn"].cursor()
     user = ctx["user"]
     if name in {"remember_note", "schedule_reminder", "notify_note", "list_notes", "find_acceptance_items", "find_people", "complete_note"}:
@@ -227,6 +236,11 @@ def _action(name, payload, ctx):
 
 def _read_definitions():
     return [
+        _function("ask_user", "缺少关键信息或需要用户选择时，展示提问卡并等用户回答。支持自填或选项；跳过不表示用户确认。按权限执行的操作仍使用相应工具的确认卡。", {
+            "title": _string("简短标题"),
+            "question": _string("需要用户回答的具体问题"),
+            "options": {"type": "array", "items": {"type": "string"}, "maxItems": 8},
+        }, ["title", "question"]),
         _function("remember_note", "保存用户要求记住的事项。提前取用物料需 kind=material_wait、数量和验收明细 ID，缺失时先保存并询问，补充时使用原 note_id 更新。只有用户明确要求通知对方时才填写 recipient_user_id。", {
             "content": _string("用户要求记住的完整事项"),
             "note_id": _integer("补充已有待完善事项时提供事项 ID"),

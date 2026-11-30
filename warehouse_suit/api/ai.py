@@ -289,6 +289,27 @@ def register_ai_routes(
         finally:
             conn.close()
 
+    @app.get("/api/purchase-summaries/<int:form_id>/coding-jobs")
+    def list_summary_coding_jobs(form_id):
+        conn = get_db()
+        try:
+            cursor = conn.cursor()
+            require_permission(cursor, "manage_purchase_summary")
+            cursor.execute("""
+                SELECT j.* FROM coding_jobs j
+                JOIN workflow_items i ON i.id = j.item_id AND i.form_id = j.form_id
+                WHERE j.form_id = ? AND j.id = (
+                    SELECT MAX(recent.id) FROM coding_jobs recent
+                    WHERE recent.item_id = j.item_id AND recent.form_id = j.form_id
+                )
+                ORDER BY j.item_id
+            """, (form_id,))
+            return jsonify({"success": True, "jobs": [public_job(row) for row in cursor.fetchall()]})
+        except Exception as exc:
+            return jsonify({"success": False, "error": str(exc)}), 400
+        finally:
+            conn.close()
+
     @app.get("/api/coding-jobs/<int:job_id>")
     def get_coding_job(job_id):
         if not AI_ENABLED:
@@ -314,14 +335,21 @@ def register_ai_routes(
             row = coding_job_row(cursor, job_id)
             if row["status"] != "needs_input":
                 raise ValueError("当前任务不需要补充信息")
-            text = str((request.get_json(force=True) or {}).get("text") or "").strip()
-            if not text:
-                raise ValueError("请填写补充内容")
+            data = request.get_json(force=True) or {}
+            branch = data.get("branch")
+            questions = public_job(row)["result"]["questions"]
+            if branch not in ("warehouse", "group") or branch not in questions:
+                raise ValueError("该项当前无需补充信息")
+            text = str(data.get("text") or "").strip()
+            if not text or len(text) > 2000:
+                raise ValueError("请填写 2000 字以内的回答")
             config = coding_runtime(cursor)
             cursor.execute(
-                "UPDATE coding_jobs SET status = 'queued', error = '', updated_at = ? WHERE id = ?",
+                "UPDATE coding_jobs SET status = 'queued', error = '', updated_at = ? WHERE id = ? AND status = 'needs_input'",
                 (now_text(), job_id),
             )
+            if cursor.rowcount != 1:
+                raise ValueError("该任务正在赋码，请稍后查看")
             conn.commit()
 
             def opener():
@@ -331,7 +359,7 @@ def register_ai_routes(
                 supplement_conn = opener()
                 try:
                     from warehouse_suit.coding_agent import run_coding_job
-                    run_coding_job(supplement_conn, job_id, config, supplement_text=text)
+                    run_coding_job(supplement_conn, job_id, config, supplement_text=text, branch=branch)
                     supplement_conn.commit()
                 except Exception as exc:
                     supplement_conn.rollback()

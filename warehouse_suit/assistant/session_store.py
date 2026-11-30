@@ -143,6 +143,10 @@ def present_messages(rows):
     for row in rows:
         if row["role"] == "tool":
             meta = row.get("tool_calls") or {}
+            if view and meta.get("name") == "ask_user":
+                question = _loads(row.get("content"), {}).get("question")
+                if question:
+                    view[-1]["question"] = question
             if view and meta.get("name") == "get_workflow":
                 result = _loads(row.get("content"), {})
                 if result.get("show_workflow_link") and result.get("data"):

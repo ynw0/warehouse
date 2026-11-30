@@ -321,11 +321,14 @@
     }
     const log = document.getElementById("aiChatLog");
     log.innerHTML = "";
+    const latest = messages[messages.length - 1];
     messages.forEach(item => {
       const bubble = appendBubble(item.role === "user" ? "user" : "ai", item.content || "");
       (item.files || []).forEach(file => addFileLine(bubble, file.name || "附件"));
       (item.tools || []).forEach(name => addToolChip(bubble, name, "done", true));
       addWorkflows(bubble, item.workflows || []);
+      if (item.question && item === latest) addQuestion(bubble, item.question);
+      else if (item.question && !item.content) setAnswer(bubble, item.question.question);
       if (item.reasoning) setThought(bubble, item.reasoning);
     });
   }
@@ -441,19 +444,27 @@
     if (window.chrome?.webview) window.chrome.webview.postMessage({ type:"assistant-state", state });
   }
 
-  async function send() {
+  async function send(questionAnswer = null) {
+    if (typeof questionAnswer !== "string") questionAnswer = null;
     await ready;
-    if (state.sending) return;
+    if (state.sending) {
+      if (questionAnswer) throw new Error("请等当前回复结束后再回答");
+      return;
+    }
     const input = document.getElementById("aiFloatQuestion");
-    const question = input.value.trim();
+    const question = questionAnswer || input.value.trim();
     if (!question && !state.files.length) return;
-    const files = state.files.slice();
+    const files = questionAnswer ? [] : state.files.slice();
     state.sending = true;
     activity("busy");
     document.getElementById("aiFloatSend").disabled = true;
-    input.value = "";
-    state.files = [];
-    renderFileChips();
+    if (!questionAnswer) {
+      input.value = "";
+      state.files = [];
+      renderFileChips();
+    }
+    const pendingQuestions = [...document.querySelectorAll("#aiChatLog .ask-user-controls:not([hidden])")];
+    pendingQuestions.forEach(controls => { controls.hidden = true; });
     const userBubble = appendBubble("user", question || "请结合附件回答。");
     files.forEach(file => addFileLine(userBubble, file.name || "附件"));
     const bubble = appendBubble("ai", "");
@@ -490,12 +501,16 @@
         });
       }
       if (buffer.trim()) answer = applyEvent(bubble, JSON.parse(buffer), answer);
-      if (!answer) throw new Error("物料小助手未返回内容");
+      if (!answer && !bubble.querySelector(".ask-user-card")) throw new Error("物料小助手未返回内容");
       if (answer && state.applySuggestion) state.applySuggestion(answer);
       activity("success");
     } catch (error) {
       activity("error");
       setAnswer(bubble, error.message || "物料小助手回复失败");
+      if (questionAnswer) {
+        pendingQuestions.forEach(controls => { controls.hidden = false; });
+        throw error;
+      }
     } finally {
       state.sending = false;
       document.getElementById("aiFloatSend").disabled = false;
@@ -524,6 +539,9 @@
       addToolChip(bubble, event.name || "工具", event.status || "start", event.ok !== false);
     } else if (event.type === "workflows") {
       addWorkflows(bubble, event.items || []);
+    } else if (event.type === "ask_user") {
+      setAnswer(bubble, "");
+      addQuestion(bubble, event.question);
     } else if (event.type === "confirmation") {
       addConfirmation(bubble, event);
     } else if (event.type === "usage") {
@@ -731,6 +749,13 @@
       button.addEventListener("click", () => state.openWorkflow(Number(item.id)).catch(showError));
       bubble.appendChild(button);
     });
+  }
+
+  function addQuestion(bubble, question) {
+    bubble.appendChild(window.WarehouseAskUser.questionCard(question, {
+      answer: value => send(`对「${question.title}」的回答：${value}`),
+      skip: () => send(`跳过「${question.title}」的提问；请保留不依赖这项信息的结果。`),
+    }));
   }
 
   function addConfirmation(bubble, item) {

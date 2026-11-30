@@ -6,7 +6,7 @@ import json
 
 from warehouse_suit.db import now_text
 from warehouse_suit.material_service import next_material_code, upsert_material_master
-from warehouse_suit.coding_agent import assert_group_codes_match_job, standard_description_from_job
+from warehouse_suit.coding_agent import verified_group_codes_for_line
 from warehouse_suit.numbering import next_form_no
 from warehouse_suit.project_service import require_project_access
 from warehouse_suit.usage_kind import pack_quantity_value, validate_usage_kind
@@ -383,13 +383,12 @@ def save_summary_to_warehouse(cursor, form_id, lines):
         existing = cursor.fetchone()
         if existing and str(existing["name"] or "").strip() and str(existing["name"] or "").strip() != str(row["material_name"] or "").strip():
             raise ValueError(f"{row['material_name']} 的物料编码已属于另一条物料")
-        category_code, service_code = assert_group_codes_match_job(
+        category_code, service_code, description = verified_group_codes_for_line(
             cursor,
             row["id"],
             patch.get("group_category_code"),
             patch.get("group_service_code"),
         )
-        description = standard_description_from_job(cursor, row["id"]) if category_code else ""
         prepared.append((row, data, code, patch, category_code, service_code, description))
     for row, data, code, patch, category_code, service_code, description in prepared:
         upsert_material_master(

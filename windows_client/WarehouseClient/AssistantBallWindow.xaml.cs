@@ -247,20 +247,19 @@ public partial class AssistantBallWindow : Window
         StateScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(0.97, 1, duration));
     }
 
-    public void EnqueueNotice(string title, string body, Action? clickAction, bool isSystemNotice)
+    public void EnqueueNotice(string title, string body, Action? clickAction)
     {
         RefreshWorkVisibility();
-        _notices.Enqueue(new AssistantNotice(title, body, clickAction, isSystemNotice));
+        _notices.Enqueue(new AssistantNotice(title, body, clickAction));
         UpdateBadge();
         ShowNextNotice();
     }
 
-    public void ClearSystemNotices()
+    public void ClearDesktopNotices()
     {
-        var remaining = _notices.Where(item => !item.IsSystemNotice).ToArray();
+        // 一键已读同时收起本地待办弹窗，待办本身由服务器继续保留。
         _notices.Clear();
-        foreach (var item in remaining) _notices.Enqueue(item);
-        if (_currentNotice?.IsSystemNotice == true) _notice?.Close();
+        _notice?.Close();
         UpdateBadge();
     }
 
@@ -315,4 +314,4 @@ public partial class AssistantBallWindow : Window
     }
 }
 
-public sealed record AssistantNotice(string Title, string Body, Action? ClickAction, bool IsSystemNotice);
+public sealed record AssistantNotice(string Title, string Body, Action? ClickAction);

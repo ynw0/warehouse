@@ -418,74 +418,101 @@
         }
       }));
       const paintJob = (itemId, job) => {
+        if (currentForm?.id !== form.id) return;
         const row = document.querySelector(`#purchaseCodingDetail [data-line-id="${itemId}"]`);
         const note = document.querySelector(`[data-ai-note="${itemId}"]`);
         if (!row || !note) return;
         const result = job.result || {};
-        if (job.status === "succeeded") {
-          const code = row.querySelector("[data-code]");
-          if (code) code.value = result.material_code || "";
-          const category = row.querySelector("[data-group-category]");
-          const service = row.querySelector("[data-group-service]");
-          if (category) category.value = result.group_category_code || "";
-          if (service) service.value = result.group_service_code || "";
-          const similar = (result.similar || []).map(item => `${item.material_code || ""} ${item.name || ""}`.trim()).filter(Boolean).join("；");
-          const ruleButton = result.new_category && !result.rule_saved ? `<button type="button" data-confirm-rule="${job.id}">确认保存分类参考</button>` : "";
-          note.innerHTML = `${ctx.escapeHtml(result.rationale || result.message || "赋码完成")}${result.standard_description ? `<br>标准描述：${ctx.escapeHtml(result.standard_description)}` : ""}${similar ? `<br>相近物料：${ctx.escapeHtml(similar)}` : ""}${ruleButton ? `<br>${ruleButton}` : ""}`;
-          note.querySelector("[data-confirm-rule]")?.addEventListener("click", async () => {
+        if (result.material_code) row.querySelector("[data-code]").value = result.material_code;
+        if (result.group_category_code) {
+          row.querySelector("[data-group-category]").value = result.group_category_code;
+          row.querySelector("[data-group-service]").value = result.group_service_code || "";
+        }
+        note.replaceChildren();
+        const addNote = text => {
+          if (!text) return;
+          const line = document.createElement("div");
+          line.textContent = text;
+          note.appendChild(line);
+        };
+        addNote(result.rationale);
+        if (result.standard_description) addNote("标准描述：" + result.standard_description);
+        addNote(result.message);
+        if (result.errors?.warehouse) addNote("库房编码：" + result.errors.warehouse);
+        if (result.errors?.group) addNote("集团分类：" + result.errors.group);
+        if (!note.childElementCount && job.error) addNote(job.error);
+
+        for (const [branch, question] of Object.entries(result.questions || {})) {
+          note.appendChild(window.WarehouseAskUser.questionCard(question, {
+            answer: async text => {
+              await ctx.api(`/api/coding-jobs/${job.id}/supplement`, {
+                method: "POST", body: JSON.stringify({ branch, text }),
+              });
+              void trackJob(itemId, job.id);
+            },
+            skip: () => {},
+          }));
+        }
+        if (result.material_code && result.new_category && !result.rule_saved) {
+          const ruleButton = document.createElement("button");
+          ruleButton.type = "button";
+          ruleButton.textContent = "确认保存分类参考";
+          ruleButton.onclick = async () => {
             try {
               await ctx.api(`/api/coding-jobs/${job.id}/confirm-rule`, { method: "POST", body: JSON.stringify({}) });
+              ruleButton.remove();
               ctx.toast("分类参考已保存");
             } catch (error) {
               ctx.toast(error.message);
             }
-          });
-          return;
+          };
+          note.appendChild(ruleButton);
         }
-        if (job.status === "needs_input") {
-          const missing = (result.missing || []).join("、");
-          note.innerHTML = `${ctx.escapeHtml(result.message || "请补充属性")}${missing ? `：${ctx.escapeHtml(missing)}` : ""}<br><input data-supplement placeholder="补充属性"><button type="button" data-send-supplement="${job.id}">提交补充</button>`;
-          note.querySelector("[data-send-supplement]")?.addEventListener("click", async () => {
-            try {
-              const text = note.querySelector("[data-supplement]")?.value || "";
-              await ctx.api(`/api/coding-jobs/${job.id}/supplement`, { method: "POST", body: JSON.stringify({ text }) });
-              note.textContent = "正在根据补充信息继续赋码";
-              await pollJob(itemId, job.id);
-            } catch (error) {
-              ctx.toast(error.message);
-            }
-          });
-          return;
-        }
-        note.textContent = job.error || result.message || "赋码失败";
       };
-      const pollJob = async (itemId, jobId) => {
+      const trackJob = async (itemId, jobId) => {
         const note = document.querySelector(`[data-ai-note="${itemId}"]`);
-        for (let attempt = 0; attempt < 150; attempt += 1) {
-          await new Promise(resolve => window.setTimeout(resolve, 2000));
-          const data = await ctx.api(`/api/coding-jobs/${jobId}`);
-          const job = data.job || {};
-          if (job.status === "queued" || job.status === "running") {
-            if (note) note.textContent = "正在赋码";
-            continue;
+        const button = document.querySelector(`[data-ai-code="${itemId}"]`);
+        if (!note || !button || currentForm?.id !== form.id) return;
+        button.disabled = true;
+        note.textContent = "正在赋码";
+        try {
+          for (let attempt = 0; attempt < 150; attempt += 1) {
+            await new Promise(resolve => window.setTimeout(resolve, 2000));
+            if (!note.isConnected || currentForm?.id !== form.id) return;
+            const { job } = await ctx.api(`/api/coding-jobs/${jobId}`);
+            if (job.status === "queued" || job.status === "running") continue;
+            paintJob(itemId, job);
+            return;
           }
-          paintJob(itemId, job);
-          return;
+          note.textContent = "赋码仍在进行，请稍后刷新查看";
+        } catch (error) {
+          note.textContent = error.message;
+        } finally {
+          button.disabled = false;
         }
-        if (note) note.textContent = "赋码仍在进行，请稍后再次点击 AI 赋码";
       };
       document.querySelectorAll("#purchaseCodingDetail [data-ai-code]").forEach(button => button.addEventListener("click", async () => {
         const itemId = Number(button.dataset.aiCode);
-        const note = document.querySelector(`[data-ai-note="${itemId}"]`);
+        button.disabled = true;
         try {
-          if (note) note.textContent = "正在赋码";
           const started = await ctx.api(`/api/purchase-summaries/${form.id}/items/${itemId}/ai-code`, { method: "POST", body: JSON.stringify({}) });
-          await pollJob(itemId, started.job_id);
+          await trackJob(itemId, started.job_id);
         } catch (error) {
-          if (note) note.textContent = error.message;
           ctx.toast(error.message);
+        } finally {
+          button.disabled = false;
         }
       }));
+      try {
+        const { jobs } = await ctx.api(`/api/purchase-summaries/${form.id}/coding-jobs`);
+        if (currentForm?.id !== form.id) return;
+        for (const job of jobs) {
+          if (job.status === "queued" || job.status === "running") void trackJob(job.item_id, job.id);
+          else paintJob(job.item_id, job);
+        }
+      } catch (error) {
+        ctx.toast(error.message);
+      }
       document.querySelectorAll("#purchaseCodingDetail [data-code]").forEach(input => {
         if (input.readOnly) return;
         const row = input.closest("[data-line-id]");

@@ -243,6 +243,70 @@ def test_save_accepts_new_code_and_requires_job_for_group_codes(db):
     assert saved["group_standard_description"] == "六角螺栓"
 
 
+def test_warehouse_code_survives_group_no_match_and_supplement(db, monkeypatch):
+    from warehouse_suit import coding_agent
+
+    cursor = db.cursor()
+    user_id = cursor.execute("SELECT id FROM users ORDER BY id LIMIT 1").fetchone()[0]
+    form_id, item_id = _summary_line(cursor, user_id, "航向真值结构物料", now_text())
+    cursor.execute("UPDATE workflow_items SET spec = ? WHERE id = ?", ("5050-8喷砂黑、2020氧化黑", item_id))
+    cursor.execute("INSERT INTO coding_jobs (form_id, item_id, status, created_at, updated_at) VALUES (?, ?, 'queued', ?, ?)",
+                   (form_id, item_id, now_text(), now_text()))
+    job_id = cursor.lastrowid
+    calls = []
+
+    def warehouse_complete(system, user):
+        calls.append("warehouse")
+        return {"material_code": "10209901010020"}
+
+    def group_complete(query, complete):
+        calls.append("group")
+        if "采购的是铝型材" in query:
+            return {"status": "success", "group_category_code": "110209", "group_service_code": "3336"}
+        return {"status": "category_no_match", "message": "二级中类没有匹配分类"}
+
+    monkeypatch.setattr(coding_agent, "classify_group_material", group_complete)
+    runtime = {"complete": warehouse_complete}
+    coding_agent.run_coding_job(db, job_id, runtime)
+    job = lambda: coding_agent.public_job(cursor.execute("SELECT * FROM coding_jobs WHERE id = ?", (job_id,)).fetchone())
+    result = job()
+    assert result["status"] == "needs_input"
+    assert result["result"]["material_code"] == "10209901010020"
+    assert "group" in result["result"]["questions"]
+
+    coding_agent.run_coding_job(db, job_id, runtime, supplement_text="采购的是铝型材", branch="group")
+    result = job()
+    assert result["status"] == "succeeded"
+    assert result["result"]["group_category_code"] == "110209"
+    assert result["result"]["material_code"] == "10209901010020"
+    assert calls == ["warehouse", "group", "group"]
+
+
+def test_group_codes_can_be_saved_with_manual_warehouse_code(db, monkeypatch):
+    from warehouse_suit import coding_agent
+
+    cursor = db.cursor()
+    user_id = cursor.execute("SELECT id FROM users ORDER BY id LIMIT 1").fetchone()[0]
+    form_id, item_id = _summary_line(cursor, user_id, "结构用铝型材", now_text())
+    cursor.execute("INSERT INTO coding_jobs (form_id, item_id, status, created_at, updated_at) VALUES (?, ?, 'queued', ?, ?)",
+                   (form_id, item_id, now_text(), now_text()))
+    job_id = cursor.lastrowid
+    monkeypatch.setattr(coding_agent, "classify_group_material", lambda *args: {
+        "status": "success", "group_category_code": "110209", "group_service_code": "3336",
+    })
+    coding_agent.run_coding_job(db, job_id, {"complete": lambda *_: {"question": "仓库分类选哪一项？"}})
+    result = coding_agent.public_job(cursor.execute("SELECT * FROM coding_jobs WHERE id = ?", (job_id,)).fetchone())
+    assert result["status"] == "needs_input"
+    assert result["result"]["material_code"] == ""
+    assert result["result"]["group_category_code"] == "110209"
+    assert "warehouse" in result["result"]["questions"]
+    save_summary_to_warehouse(cursor, form_id, [{
+        "id": item_id, "material_code": "10209901010030",
+        "group_category_code": "110209", "group_service_code": "3336",
+    }])
+    assert cursor.execute("SELECT group_category_code FROM materials WHERE material_code = ?", ("10209901010030",)).fetchone()[0] == "110209"
+
+
 def _summary_line(cursor, user_id, name, now):
     cursor.execute(
         """

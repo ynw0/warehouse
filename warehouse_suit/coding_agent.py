@@ -6,6 +6,7 @@ import json
 import threading
 
 from warehouse_suit.ai_client import http_error_detail, openai_chat_completion
+from warehouse_suit.assistant.questions import user_question
 from warehouse_suit.ai_materials import ai_prefix_context, ai_similar_materials
 from warehouse_suit.category_rules import rules_text, save_confirmed_rule
 from warehouse_suit.db import now_text
@@ -21,6 +22,7 @@ WAREHOUSE_CODE_PROMPT = """你是仓库物料编码助手。只判断本库物�
 参考里已有同一物料时，same_as_existing 填 true，material_code 填那条已有编码。
 否则给出新的 14 位编码，说明参考了哪些物料，以及末四位为什么这样取。
 现有大中小类都不合适时，new_category 填 true，并在 proposed_rule 里写出建议。
+如果缺少决定分类的事实，暂不生成编码，返回 {"question":"一条具体的问题","options":["可选答案"]}；只有明确的分类选择才给选项，否则留空。
 只输出一个 JSON 对象，不要输出其他文字：
 {"same_as_existing": false, "material_code": "", "rationale": "", "new_category": false, "proposed_rule": {"warehouse_code": "", "major_code": "", "middle_code": "", "small_code": "", "major_name": "", "middle_name": "", "small_name": "", "reason": ""}}
 """
@@ -178,44 +180,39 @@ def public_job(row):
             "new_category": bool(result.get("new_category")),
             "proposed_rule": result.get("proposed_rule") or {},
             "rule_saved": bool(result.get("rule_saved")),
+            "questions": result.get("questions") or {},
+            "errors": result.get("errors") or {},
         },
     }
 
 
-def latest_succeeded_job(cursor, item_id):
-    cursor.execute(
-        """
-        SELECT * FROM coding_jobs
-        WHERE item_id = ? AND status = 'succeeded'
-        ORDER BY id DESC LIMIT 1
-        """,
-        (int(item_id),),
-    )
-    row = cursor.fetchone()
-    return dict(row) if row else None
-
-
-def assert_group_codes_match_job(cursor, item_id, category_code, service_code):
+def verified_group_codes_for_line(cursor, item_id, category_code, service_code):
+    """仅保存已由集团码表核对的结果，库房编码的任务状态独立。"""
     category_code = str(category_code or "").strip()
     service_code = str(service_code or "").strip()
     if not category_code and not service_code:
-        return "", ""
-    job = latest_succeeded_job(cursor, item_id)
-    if not job:
-        raise ValueError("集团编码只能来自成功的赋码任务")
-    result = _json_load(job["result_json"])
-    expected_category = str(result.get("group_category_code") or "")
-    expected_service = str(result.get("group_service_code") or "")
-    if category_code != expected_category or service_code != expected_service:
-        raise ValueError("集团编码必须与该行最近一次成功赋码的结果一致")
-    return category_code, service_code
-
-
-def standard_description_from_job(cursor, item_id):
-    job = latest_succeeded_job(cursor, item_id)
-    if not job:
-        return ""
-    return str(_json_load(job["result_json"]).get("standard_description") or "")
+        return "", "", ""
+    cursor.execute(
+        """
+        SELECT result_json FROM coding_jobs
+        WHERE item_id = ? AND status IN ('succeeded', 'needs_input', 'partial')
+        ORDER BY id DESC
+        """,
+        (int(item_id),),
+    )
+    rows = cursor.fetchall()
+    if not rows:
+        raise ValueError("集团编码必须来自本行的赋码任务")
+    for row in rows:
+        result = _json_load(row["result_json"])
+        if not result.get("group_category_code"):
+            continue
+        if (category_code, service_code) == (
+            result.get("group_category_code") or "", result.get("group_service_code") or "",
+        ):
+            return category_code, service_code, result.get("standard_description") or ""
+        break
+    raise ValueError("集团编码必须与该行最近一次已核对的集团分类结果一致")
 
 
 def start_coding_job(db_opener, job_id, ai_config):
@@ -238,10 +235,10 @@ def start_coding_job(db_opener, job_id, ai_config):
     threading.Thread(target=run, name="coding-job-%s" % job_id, daemon=True).start()
 
 
-def run_coding_job(conn, job_id, ai_config, supplement_text=""):
+def run_coding_job(conn, job_id, ai_config, supplement_text="", branch=""):
     """同步执行，供测试和补充信息使用。"""
     _set_status(conn, job_id, "running", "")
-    _execute(conn, job_id, ai_config, supplement_text=supplement_text)
+    _execute(conn, job_id, ai_config, supplement_text=supplement_text, branch=branch)
 
 
 def confirm_category_rule(cursor, job_id, operator_name):
@@ -250,9 +247,9 @@ def confirm_category_rule(cursor, job_id, operator_name):
     row = cursor.fetchone()
     if not row:
         raise ValueError("赋码任务不存在")
-    if row["status"] != "succeeded":
-        raise ValueError("只有成功的赋码任务可以保存分类参考")
     result = _json_load(row["result_json"])
+    if row["status"] not in {"succeeded", "needs_input", "partial"} or not result.get("material_code"):
+        raise ValueError("库房编码生成后才能保存分类参考")
     if not result.get("new_category"):
         raise ValueError("这次判断没有新的大中小类")
     save_confirmed_rule(cursor, result.get("proposed_rule") or {}, result.get("material_code") or "", operator_name)
@@ -263,7 +260,7 @@ def confirm_category_rule(cursor, job_id, operator_name):
     )
 
 
-def _execute(conn, job_id, ai_config, supplement_text):
+def _execute(conn, job_id, ai_config, supplement_text, branch=""):
     cursor = conn.cursor()
     cursor.execute("SELECT * FROM coding_jobs WHERE id = ?", (int(job_id),))
     job = cursor.fetchone()
@@ -276,63 +273,86 @@ def _execute(conn, job_id, ai_config, supplement_text):
     name = str(item["material_name"] or "").strip()
     if not name:
         raise ValueError("这一行没有物料名称")
-    previous = _json_load(job["result_json"])
+    payload = _json_load(job["result_json"])
+    questions = payload.setdefault("questions", {})
+    errors = payload.setdefault("errors", {})
+    answers = payload.setdefault("answers", {})
     complete = ai_config["complete"]
-    query = " ".join(part for part in (name, item["brand_model"], item["spec"], item["unit"]) if part)
-    if supplement_text:
-        group = supplement_group_material(previous.get("group") or previous, supplement_text, complete)
-    else:
-        group = classify_group_material(query, complete)
-    if group.get("status") in _SUPPLEMENT:
-        _store(cursor, job_id, "needs_input", _group_payload(group, item), "")
-        return
-    if group.get("status") not in _FILLABLE or not group.get("group_category_code"):
-        raise ValueError(group.get("message") or "集团分类失败")
-    references, similar = reference_packet(cursor, name, item["brand_model"], item["spec"])
-    decision = complete(
-        WAREHOUSE_CODE_PROMPT,
-        "物料：%s\n品牌型号：%s\n技术规格：%s\n单位：%s\n\n%s" % (
-            name, item["brand_model"] or "", item["spec"] or "", item["unit"] or "", references,
-        ),
+    material = "名称：%s\n品牌型号：%s\n技术规格：%s\n单位：%s" % (
+        name, item["brand_model"] or "", item["spec"] or "", item["unit"] or "",
     )
+
+    # 每项独立保留结果。补答只重新运行提问的那一项。
+    for key in ([branch] if supplement_text else ["warehouse", "group"]):
+        questions.pop(key, None)
+        errors.pop(key, None)
+        if supplement_text:
+            answers.setdefault(key, []).append(supplement_text)
+        detail = "\n".join([material, *answers.get(key, [])])
+        try:
+            if key == "warehouse":
+                _assign_warehouse(cursor, payload, item, detail, complete)
+            else:
+                _assign_group(payload, detail, supplement_text, complete)
+        except Exception as exc:
+            errors[key] = str(exc) or "赋码失败"
+
+    if questions:
+        status = "needs_input"
+    elif all(payload.get(key) for key in ("material_code", "group_category_code", "group_service_code")) and not errors:
+        status = "succeeded"
+    elif payload.get("material_code") or payload.get("group_category_code"):
+        status = "partial"
+    else:
+        status = "failed"
+    _store(cursor, job_id, status, payload, "；".join(errors.values()) if status == "failed" else "")
+
+
+def _assign_warehouse(cursor, payload, item, detail, complete):
+    name = str(item["material_name"]).strip()
+    references, similar = reference_packet(cursor, name, item["brand_model"], item["spec"])
+    decision = complete(WAREHOUSE_CODE_PROMPT, f"{detail}\n\n{references}")
+    if decision.get("question"):
+        payload["questions"]["warehouse"] = user_question({
+            "title": "补充库房编码信息",
+            "question": decision["question"],
+            "options": decision.get("options") or [],
+        })
+        return
     code = judge_warehouse_code(cursor, name, decision)
-    codes = group_codes_from_tool(group)
-    payload = {
+    payload.update({
         "material_code": code,
         "rationale": str(decision.get("rationale") or ""),
         "similar": [
-            {
-                "material_code": row.get("material_code") or "",
-                "name": row.get("name") or "",
-                "brand_model": row.get("brand_model") or "",
-                "spec": row.get("spec") or "",
-            }
+            {field: row.get(field) or "" for field in ("material_code", "name", "brand_model", "spec")}
             for row in similar
         ],
         "new_category": bool(decision.get("new_category")),
         "proposed_rule": decision.get("proposed_rule") or {},
-        "missing": group.get("missing") or [],
-        "message": group.get("message") or "",
-        "group": group,
-    }
-    payload.update(codes)
-    _store(cursor, job_id, "succeeded", payload, "")
+    })
 
 
-def _group_payload(group, item):
-    payload = {
-        "material_code": "",
-        "rationale": "",
-        "similar": [],
-        "missing": group.get("missing") or [],
-        "message": group.get("message") or "请补充集团分类所需属性",
-        "group": group,
-        "new_category": False,
-        "proposed_rule": {},
-    }
-    payload.update(group_codes_from_tool(group))
-    payload["line_name"] = item["material_name"]
-    return payload
+def _assign_group(payload, detail, supplement_text, complete):
+    previous = payload.get("group") or {}
+    if supplement_text and previous.get("status") in _SUPPLEMENT:
+        group = supplement_group_material(previous, supplement_text, complete)
+    else:
+        group = classify_group_material(detail, complete)
+    status = group.get("status")
+    payload.update(group=group, missing=group.get("missing") or [], message=group.get("message") or "")
+    if status in _FILLABLE | _SUPPLEMENT:
+        payload.update(group_codes_from_tool(group))
+    if status in _SUPPLEMENT or status == "category_no_match":
+        missing = "、".join(str(value) for value in payload["missing"])
+        if status == "category_no_match":
+            question = "这次实际采购的是什么？请补充物料本体、材质及交付形态（例如原材料、加工零件或组装件）。"
+        elif missing:
+            question = f"请补充以下属性：{missing}。"
+        else:
+            question = "请补充能区分集团分类的物料类型、规格或用途。"
+        payload["questions"]["group"] = user_question({"title": "补充集团分类信息", "question": question})
+    elif status not in _FILLABLE or not group.get("group_category_code"):
+        raise ValueError(group.get("message") or "集团分类失败")
 
 
 def _set_status(conn, job_id, status, error):

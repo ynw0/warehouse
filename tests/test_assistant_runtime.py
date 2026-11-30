@@ -590,3 +590,38 @@ def test_acceptance_reminder_confirms_actual_assignees_and_skips_changed_tasks(c
     assert client.post(endpoint, json={}).status_code != 200
     notices = db.execute("SELECT user_id FROM notifications WHERE title = '验收催办'").fetchall()
     assert [row["user_id"] for row in notices] == [assignee["id"]]
+
+
+def test_ask_user_pauses_before_other_tool_calls_and_restores_card():
+    from warehouse_suit.assistant.loop import run_loop
+    from warehouse_suit.assistant.session_store import present_messages
+    from warehouse_suit.assistant.tools import execute_tool
+    import time
+
+    model_calls = []
+    rows = []
+    question = {"title": "确认物料本体", "question": "采购的是型材还是装配件？", "options": ["型材", "装配件"]}
+
+    def complete(request):
+        yield {"type": "_message", "message": {"tool_calls": [
+            {"name": "memory_save", "arguments": {"body": "不能写入"}},
+            {"name": "ask_user", "arguments": question},
+        ]}}
+
+    def execute(name, arguments):
+        model_calls.append(name)
+        return execute_tool(name, arguments, {"allowed": ["ask_user"]})
+
+    def record(role, content, reasoning, tool_meta, usage):
+        rows.append({"id": len(rows) + 1, "role": role, "content": content, "tool_calls": tool_meta})
+        return rows[-1]["id"]
+
+    events = list(run_loop(
+        messages=[], profile={"max_output_tokens": 1024, "capabilities": {"reasoning": False}},
+        thinking_level="off", model="stub", tool_defs=[{}], execute=execute,
+        complete_events=complete, record=record, deadline=time.monotonic() + 5, max_rounds=2,
+    ))
+    assert model_calls == ["ask_user"]
+    assert any(event["type"] == "ask_user" and event["question"] == question for event in events)
+    assert events[-1]["type"] == "_result"
+    assert present_messages(rows)[0]["question"] == question

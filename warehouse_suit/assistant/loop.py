@@ -191,6 +191,10 @@ def run_loop(*, messages, profile, thinking_level, model, tool_defs, execute, co
         content = str(message.get("content") or "")
         reasoning = str(message.get("reasoning") or "")
         calls = [] if not tool_defs else _calls(message.get("tool_calls") or [], round_index)
+        # 补问时结束本轮，避免同批调用在用户回答前办理操作。
+        question_call = next((call for call in calls if call["name"] == "ask_user"), None)
+        if question_call:
+            calls = [question_call]
         assistant_message = {"role": "assistant", "content": content}
         if calls:
             assistant_message["tool_calls"] = [
@@ -224,6 +228,9 @@ def run_loop(*, messages, profile, thinking_level, model, tool_defs, execute, co
             tool_text = str(outcome.get("text") or "")
             record("tool", tool_text, "", {"tool_call_id": call["id"], "name": call["name"]}, {})
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": tool_text})
+            if outcome.get("question"):
+                yield _done("", usage, message_id, confirmations)
+                return
         if confirmations:
             yield _done("请核对确认卡中的内容，确认后提交。", usage, message_id, confirmations)
             return
@@ -246,6 +253,7 @@ def system_prompt(profile, memory, summary):
             "用户询问自己有哪些待办时，调用 list_my_todos 查询当前账号待办并根据结果回答；has_more 为真时继续查询下一页。不要用可见流程、用户或临时库存代替待办。",
             "用户询问验收分给谁超过两天还没办，调用 list_overdue_acceptance_tasks；has_more 为真时继续分页，按实际办理人汇总单号与分配时间。先给名单时仅查询，等用户明确要求发送才用 send_acceptance_reminders 生成确认卡；禁止用发起人代替办理人，或用 notify_note 绕过确认卡。",
             "办理新建、修改、删除时调用对应工具。需要人工确认的工具不会立即执行，要告诉用户在对话里点确认执行。口头同意不算确认。",
+            "缺少必填信息、分类依据或需要用户选择时，使用 ask_user 生成提问卡。跳过不等于同意。一轮只补问一次，收到回答再继续。",
             "一次只办理一个写操作。缺必填项时先问，不要猜。创建流程先整理完整字段，调用创建工具生成确认卡，等待用户点击确认，确认前不得声称已提交。",
             "用户询问集团物料编码、所属分类编码或物品和服务分类代码时，调用 get_group_material_codes；这些码来自系统集团码表，与仓库14位物料编码和分类段不同。按工具结果回答，缺信息时询问 missing，不得声称系统没有集团分类数据源。",
             "编物料编码时先用工具读取分类规则和已有编码。分类只以工具返回的规则为准。已有相同物料时列出已有编码，不要另编。",

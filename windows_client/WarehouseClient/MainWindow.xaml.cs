@@ -397,7 +397,7 @@ public partial class MainWindow : Window
             _isFirstSystemNotificationPoll = false;
             if (showInitialSummary && items.Count > 0)
             {
-                ShowNotification("系统通知", $"您有 {items.Count} 条未读通知", OpenNotificationsPage, isSystemNotice: true);
+                ShowNotification("系统通知", $"您有 {items.Count} 条未读通知", OpenNotificationsPage);
             }
             return;
         }
@@ -406,7 +406,7 @@ public partial class MainWindow : Window
         {
             var title = string.IsNullOrWhiteSpace(item.Title) ? "系统通知" : item.Title;
             var body = string.IsNullOrWhiteSpace(item.Body) ? title : item.Body;
-            ShowNotification(title, body, OpenNotificationsPage, isSystemNotice: true);
+            ShowNotification(title, body, OpenNotificationsPage);
         }
     }
 
@@ -416,7 +416,7 @@ public partial class MainWindow : Window
         ShowNotification(title, body, openTodoOnClick ? OpenTodoPage : null);
     }
 
-    private void ShowNotification(string title, string body, Action? clickAction, bool isSystemNotice = false)
+    private void ShowNotification(string title, string body, Action? clickAction)
     {
         _lastBalloonClickAction = clickAction;
         // 免打扰状态同时抑制托盘气泡，不能绕过桌面形象的隐藏规则。
@@ -427,7 +427,7 @@ public partial class MainWindow : Window
         }
 
         if (_settings.ShowDesktopToast)
-            _assistantBall?.EnqueueNotice(title, body, clickAction, isSystemNotice);
+            _assistantBall?.EnqueueNotice(title, body, clickAction);
     }
 
     private async Task OpenAssistantAsync()
@@ -459,7 +459,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            _assistantBall?.EnqueueNotice("打开小助手失败", ex.Message, null, false);
+            _assistantBall?.EnqueueNotice("打开小助手失败", ex.Message, null);
         }
         finally
         {
@@ -482,12 +482,12 @@ public partial class MainWindow : Window
         try
         {
             await _apiClient.MarkAllNotificationsReadAsync();
-            _assistantBall?.ClearSystemNotices();
+            _assistantBall?.ClearDesktopNotices();
             await PollNotificationsAsync(showInitialSummary: false);
         }
         catch (Exception ex)
         {
-            _assistantBall?.EnqueueNotice("一键已读失败", ex.Message, null, false);
+            _assistantBall?.EnqueueNotice("一键已读失败", ex.Message, null);
         }
     }
 
